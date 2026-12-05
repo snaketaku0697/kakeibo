@@ -33,13 +33,14 @@ class DB:
 
 
 def detect_tiles(img):
-    """暗い背景上の縦長カード矩形を検出"""
+    """暗い背景上の縦長カード矩形を検出。画面端で切れた行はグリッド間隔から推定（partial）"""
     H = img.shape[0]
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     mask = (hsv[..., 2] > 95).astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    tiles = []
+    # 外周UIとつながる場合があるため全階層を見る
+    cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    cand = []
     for c in cnts:
         x, y, w, h = cv2.boundingRect(c)
         if not (0.08 * H < h < 0.7 * H):
@@ -48,12 +49,34 @@ def detect_tiles(img):
             continue
         if cv2.contourArea(c) < 0.85 * w * h:
             continue
-        tiles.append((x, y, w, h))
+        cand.append((x, y, w, h))
+    # 入れ子・重複を除去（大きい方を残す）
+    cand.sort(key=lambda t: -t[2] * t[3])
+    tiles = []
+    for t in cand:
+        if all(not (abs(t[0] - u[0]) < u[2] * 0.3 and abs(t[1] - u[1]) < u[3] * 0.3) for u in tiles):
+            tiles.append(t)
+    tiles = [(x, y, w, h, False) for x, y, w, h in tiles]
+    # 下端で切れた行を推定
+    if len(tiles) >= 2:
+        ys = sorted({round(t[1] / 10) * 10 for t in tiles})
+        w = int(np.median([t[2] for t in tiles]))
+        h = int(np.median([t[3] for t in tiles]))
+        dy = int(np.median(np.diff(ys))) if len(ys) >= 2 else int(h * 1.15)
+        last = [t for t in tiles if abs(t[1] - max(t[1] for t in tiles)) < h * 0.3]
+        ny = int(np.median([t[1] for t in last])) + dy
+        if ny + h * 0.55 < H:   # イラスト上半分以上が見えていれば対象
+            for t in last:
+                if any(abs(u[0] - t[0]) < w * 0.3 and abs(u[1] - ny) < h * 0.3 for u in tiles):
+                    continue
+                region = mask[ny:min(H, ny + h), t[0]:t[0] + w]
+                if region.size and (region > 0).mean() > 0.35:   # 推定位置に実際に何かある
+                    tiles.append((t[0], ny, w, h, True))
     return sorted(tiles, key=lambda t: (round(t[1] / (t[3] * 0.5)), t[0]))
 
 
 def crop(img, box, rel):
-    x, y, w, h = box
+    x, y, w, h = box[:4]
     x0, y0, x1, y1 = rel
     return img[int(y + y0 * h):int(y + y1 * h), int(x + x0 * w):int(x + x1 * w)]
 
@@ -103,32 +126,65 @@ def identify(db, img, box):
 _DIGITS = None
 
 
-def read_count(img, box):
-    """カード下部の「x数字」を数字テンプレートで読む（※実画面のフォントで要校正）"""
+def _fit(g, size=32):
+    """縦横比を保ったまま正方形キャンバスに収める（「1」と「7」等の取り違え防止）"""
+    h, w = g.shape[:2]
+    sc = (size - 4) / max(h, w)
+    r = cv2.resize(g, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
+    c = np.zeros((size, size), np.uint8)
+    y0, x0 = (size - r.shape[0]) // 2, (size - r.shape[1]) // 2
+    c[y0:y0 + r.shape[0], x0:x0 + r.shape[1]] = r
+    return c
+
+
+def _digit_templates():
     global _DIGITS
-    x, y, w, h = box
-    roi = img[y + h:min(img.shape[0], y + h + int(0.25 * h)), x:x + w]
-    if roi.size == 0:
-        return None
-    g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    _, b = cv2.threshold(g, 180, 255, cv2.THRESH_BINARY)
-    cnts, _ = cv2.findContours(b, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    boxes = sorted([cv2.boundingRect(c) for c in cnts if cv2.boundingRect(c)[3] > 0.04 * h],
-                   key=lambda r: r[0])
-    if not boxes:
-        return None
     if _DIGITS is None:
         _DIGITS = {}
+        tdir = ROOT / "digits"           # 実画面から切り出した数字（あれば優先）
         for d in range(1, 10):
-            t = np.zeros((60, 50), np.uint8)
-            cv2.putText(t, str(d), (5, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.6, 255, 4)
-            ys, xs = np.nonzero(t)
-            _DIGITS[d] = cv2.resize(t[ys.min():ys.max() + 1, xs.min():xs.max() + 1], (20, 30))
-    bx, by, bw, bh = boxes[-1]          # 最右の塊を数字とみなす（左は「x」）
-    glyph = cv2.resize(b[by:by + bh, bx:bx + bw], (20, 30))
-    scores = {d: cv2.matchTemplate(glyph, t, cv2.TM_CCOEFF_NORMED)[0, 0] for d, t in _DIGITS.items()}
-    d = max(scores, key=scores.get)
-    return d if scores[d] > 0.5 else None
+            f = tdir / f"{d}.png"
+            if f.exists():
+                t = cv2.imread(str(f), cv2.IMREAD_GRAYSCALE)
+            else:
+                t = np.zeros((60, 50), np.uint8)
+                cv2.putText(t, str(d), (5, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.6, 255, 4)
+            ys, xs = np.nonzero(t > 127)
+            _DIGITS[d] = _fit(t[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+    return _DIGITS
+
+
+def _glyph(roi, min_h):
+    g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    _, b = cv2.threshold(g, 200, 255, cv2.THRESH_BINARY)
+    cnts, _ = cv2.findContours(b, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rs = [cv2.boundingRect(c) for c in cnts]
+    rs = [r for r in rs if r[3] > min_h and r[3] > r[2] * 0.9]
+    if not rs:
+        return None
+    bx, by, bw, bh = max(rs, key=lambda r: r[0] + r[2])   # 最右の塊（左の「x」等は除外）
+    return _fit(b[by:by + bh, bx:bx + bw])
+
+
+def read_count(img, box):
+    """所持枚数: 1) カード内右下  2) カード直下 の順に数字を探す（※フォントは digits/ で校正）"""
+    x, y, w, h, partial = box
+    if partial:
+        return None
+    rois = [img[y + int(0.82 * h):y + h, x + int(0.72 * w):x + w],
+            img[y + h:min(img.shape[0], y + h + int(0.25 * h)), x:x + w]]
+    for roi in rois:
+        if roi.size == 0:
+            continue
+        glyph = _glyph(roi, 0.06 * h)
+        if glyph is None:
+            continue
+        scores = {d: cv2.matchTemplate(glyph, t, cv2.TM_CCOEFF_NORMED)[0, 0]
+                  for d, t in _digit_templates().items()}
+        d = max(scores, key=scores.get)
+        if scores[d] > 0.5:
+            return d
+    return None
 
 
 def main():
@@ -146,12 +202,13 @@ def main():
     for n, box in enumerate(tiles, 1):
         r = identify(db, img, box)
         r["count"] = read_count(img, box)
-        r["box"] = list(box)
+        r["box"] = list(box[:4])
+        r["partial"] = box[4]
         c = db.cards[r["card_idx"]]
         r["name_ja"] = c["name_ja"] if r["status"] == "確定" else None
         r["candidate"] = f'{c["name_ja"]} / {c["name"]}'
         rows.append(r)
-        x, y, w, h = box
+        x, y, w, h = box[:4]
         col = (0, 200, 0) if r["status"] == "確定" else (0, 165, 255)
         cv2.rectangle(vis, (x, y), (x + w, y + h), col, 4)
         cv2.putText(vis, f"#{n} {r['inliers']}", (x, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.8, col, 2)
@@ -160,6 +217,8 @@ def main():
     print("| # | 判定 | カード名 | 枚数 | inliers(1位/2位) | 確信度 |")
     print("|---|---|---|---|---|---|")
     for n, r in enumerate(rows, 1):
+        if r["partial"]:
+            r["status"] += "(見切れ)"
         name = r["name_ja"] or f'（候補: {r["candidate"]}）'
         print(f'| {n} | {r["status"]} | {name} | {r["count"]} | {r["inliers"]}/{r["second"]} | {r["confidence"]} |')
 
